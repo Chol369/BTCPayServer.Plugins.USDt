@@ -251,7 +251,9 @@ public class USDtTransferListenerTests
         var filter = request["params"]![0]!;
         Assert.Equal("0x64", filter.Value<string>("fromBlock"));
         Assert.Equal("0x64", filter.Value<string>("toBlock"));
-        Assert.Single((JArray)filter["topics"]!);
+        var topics = (JArray)filter["topics"]!;
+        Assert.Equal(3, topics.Count);
+        Assert.Equal(26, ((JArray)topics[2]).Count);
         Assert.Contains(fixture.Log(7).Value<string>("address")!, filter["address"]!.ToString());
     }
 

@@ -65,7 +65,7 @@ internal static class USDtTransferMatcher
                             throw new InvalidOperationException($"Stored USDt payment {stored.TransactionId} does not match the returned transfer log.");
                         id = stored.TransactionId;
                     }
-                    return new TransferMatchSnapshot(change.To.ToLowerInvariant(), change.From, change.To, change.Value, id);
+                    return new TransferMatchSnapshot(change.To.ToLowerInvariant(), change.From, change.To, change.Value, id, change.BlockNumber);
                 });
             })
             .Where(match => destinationKeySet.Contains(match.DestinationKey))
@@ -80,7 +80,8 @@ internal static class USDtTransferMatcher
         string TransactionHash,
         string TransactionIndex,
         bool Removed,
-        BigInteger? LogIndex = null);
+        BigInteger? LogIndex = null,
+        BigInteger? BlockNumber = null);
 
     internal sealed record ExistingTransferSnapshot(string TransactionId, string To, BigInteger Value);
 
@@ -89,5 +90,6 @@ internal static class USDtTransferMatcher
         string From,
         string To,
         BigInteger TotalAmount,
-        string TransactionId);
+        string TransactionId,
+        BigInteger? BlockNumber = null);
 }

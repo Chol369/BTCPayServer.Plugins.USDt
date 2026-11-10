@@ -15,6 +15,7 @@ using Microsoft.Extensions.Logging;
 using Nethereum.Contracts;
 using Nethereum.Contracts.Standards.ERC20.ContractDefinition;
 using Nethereum.Hex.HexTypes;
+using Nethereum.JsonRpc.Client;
 using Nethereum.RPC.Eth.DTOs;
 
 namespace BTCPayServer.Plugins.USDt.Services;
@@ -39,6 +40,7 @@ public class TronUSDtListener(
         handlers,
         paymentService)
 {
+    private readonly ILogger<TronUSDtListener> _logger = logger;
     private readonly USDtTrackedInvoiceProvider _trackedInvoiceProvider = trackedInvoiceProvider;
     private readonly PaymentMethodHandlerDictionary _handlers = handlers;
 
@@ -55,6 +57,8 @@ public class TronUSDtListener(
     protected override string RateLimitNodeName => "Tron";
 
     protected override bool UseExponentialRateLimitBackoff => true;
+
+    protected override bool UseRangeScan => true;
 
     protected override TimeSpan GetHeadPollingDelay(TronUSDtLikeConfigurationItem configurationItem)
     {
@@ -73,9 +77,20 @@ public class TronUSDtListener(
 
     protected override LogLevel EmptyQueueBlockAdvanceLogLevel => LogLevel.Debug;
 
-    protected override async Task<IReadOnlyCollection<USDtTransferMatch>> GetTransfersAsync(
+    protected override Task<IReadOnlyCollection<USDtTransferMatch>> GetTransfersAsync(
         PaymentMethodId paymentMethodId,
         BlockWithTransactions block,
+        IReadOnlyDictionary<string, InvoiceEntity> invoicesPerAddress,
+        CancellationToken stoppingToken)
+    {
+        var number = (long)block.Number.Value;
+        return GetRangeTransfersAsync(paymentMethodId, number, number, invoicesPerAddress, stoppingToken);
+    }
+
+    protected override async Task<IReadOnlyCollection<USDtTransferMatch>> GetRangeTransfersAsync(
+        PaymentMethodId paymentMethodId,
+        long fromBlock,
+        long toBlock,
         IReadOnlyDictionary<string, InvoiceEntity> invoicesPerAddress,
         CancellationToken stoppingToken)
     {
@@ -84,11 +99,51 @@ public class TronUSDtListener(
         var contractAddress = configuration.SmartContractAddress;
         var transferEvent = web3Client.Eth.GetEvent<TransferEventDTO>(
             TronUSDtAddressHelper.Base58ToHex(contractAddress));
-        var changes = await transferEvent.GetAllChangesAsync(
-            transferEvent.CreateFilterInput(new BlockParameter(block.Number), new BlockParameter(block.Number)));
 
-        if (changes == null)
-            throw new InvalidOperationException($"Unable to get changes {block.Number}");
+        // The keys of invoicesPerAddress are lowercased Base58 and cannot be decoded, so the filter
+        // is built from each invoice's own case-preserved destination.
+        var recipients = new List<string>();
+        foreach (var invoice in invoicesPerAddress.Values)
+        {
+            var destination = invoice.GetPaymentPrompt(paymentMethodId)?.Destination;
+            if (string.IsNullOrWhiteSpace(destination))
+                continue;
+            try
+            {
+                recipients.Add(TronUSDtAddressHelper.Base58ToHex(destination));
+            }
+            catch (FormatException e)
+            {
+                _logger.LogError(e, "Invoice {InvoiceId} has an invalid TRON destination and is left out of the scan.",
+                    invoice.Id);
+            }
+        }
+
+        var changes = new List<EventLog<TransferEventDTO>>();
+        foreach (var batch in EVMUSDtListener.BatchDestinationAddresses(recipients, USDtRangeScanPolicy.MaxRecipientsPerQuery))
+        {
+            var filter = transferEvent.CreateFilterInput(
+                (object[]?)null,
+                (object[])batch,
+                new BlockParameter(new HexBigInteger(fromBlock)),
+                new BlockParameter(new HexBigInteger(toBlock)));
+            List<EventLog<TransferEventDTO>> part;
+            await PaceRangeCallAsync(stoppingToken);
+            try
+            {
+                part = await transferEvent.GetAllChangesAsync(filter);
+            }
+            catch (RpcResponseException e)
+            {
+                throw new InvalidOperationException(
+                    $"The TRON node refused eth_getLogs for blocks {fromBlock}-{toBlock} with {batch.Length} recipients: {e.Message}",
+                    e);
+            }
+
+            if (part == null)
+                throw new InvalidOperationException($"Unable to get changes {fromBlock}-{toBlock}");
+            changes.AddRange(part);
+        }
 
         var matchedChanges = changes
             .Where(t => !t.Log.Removed && TronUSDtAddressHelper.HexToBase58(t.Log.Address)
@@ -101,7 +156,8 @@ public class TronUSDtListener(
                 t.Log.TransactionHash,
                 t.Log.TransactionIndex?.ToString() ?? string.Empty,
                 t.Log.Removed,
-                t.Log.LogIndex?.Value))
+                t.Log.LogIndex?.Value,
+                t.Log.BlockNumber?.Value))
             .ToArray();
         if (matchedChanges.Length == 0)
             return [];
@@ -111,25 +167,32 @@ public class TronUSDtListener(
             .Distinct()
             .ToArray();
         var invoicesWithPayments = await _trackedInvoiceProvider.GetInvoicesWithPayments(invoiceIds, stoppingToken);
+        var storedTransfers = invoicesWithPayments.SelectMany(invoice => invoice.GetPayments(false))
+            .Where(payment => payment.PaymentMethodId == paymentMethodId)
+            .Select(payment =>
+            {
+                var details = (TronUSDtLikePaymentData)_handlers[paymentMethodId].ParsePaymentDetails(payment.Details);
+                return new USDtTransferMatcher.ExistingTransferSnapshot(details.TransactionId,
+                    TronUSDtAddressHelper.Base58ToHex(details.To),
+                    Nethereum.Web3.Web3.Convert.ToWei(payment.Value, configuration.Divisibility));
+            })
+            .ToArray();
+        // The matcher reuses a stored payment's exact id (it looks ids up ignoring case), so a match whose id is
+        // in this set is a payment BTCPay already holds.
+        var storedIds = storedTransfers.Select(transfer => transfer.TransactionId).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         return USDtTransferMatcher.ToTransferMatchSnapshots(
                 matchedChanges,
                 matchedChanges.Select(change => change.To),
-                invoicesWithPayments.SelectMany(invoice => invoice.GetPayments(false))
-                    .Where(payment => payment.PaymentMethodId == paymentMethodId)
-                    .Select(payment =>
-                    {
-                        var details = (TronUSDtLikePaymentData)_handlers[paymentMethodId].ParsePaymentDetails(payment.Details);
-                        return new USDtTransferMatcher.ExistingTransferSnapshot(details.TransactionId,
-                            TronUSDtAddressHelper.Base58ToHex(details.To),
-                            Nethereum.Web3.Web3.Convert.ToWei(payment.Value, configuration.Divisibility));
-                    }))
+                storedTransfers)
             .Select(match => new USDtTransferMatch(
                 TronUSDtAddressHelper.HexToBase58(match.To).ToLowerInvariant(),
                 TronUSDtAddressHelper.HexToBase58(match.From),
                 TronUSDtAddressHelper.HexToBase58(match.To),
                 match.TotalAmount,
-                match.TransactionId))
+                match.TransactionId,
+                (long)(match.BlockNumber ?? throw new InvalidOperationException("USDt transfer log has no block number.")),
+                storedIds.Contains(match.TransactionId)))
             .ToArray();
     }
 
